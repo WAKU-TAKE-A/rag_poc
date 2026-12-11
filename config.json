@@ -9,6 +9,12 @@
   "llm_system_prompt": "あなたは提供されたコンテキストに忠実に答える優秀なAIアシスタントです。",
   "llm_user_prompt_template": "以下の【コンテキスト】を元に、ユーザーの【質問】に日本語で回答してください。コンテキストに直接的な答えがない場合でも、具体例や文脈から推測できる場合は、その旨を断った上で可能性のある回答を提示してください。\n\n【コンテキスト】\n{context}\n\n【質問】\n{query}\n\n【回答】",
   "search_limit": 7,
+  "search_candidates": 35,
+  "min_vector_score": 0.82,
   "embed_workers": 5,
-  "chunk_max_chars": 1000
+  "chunk_max_chars": 1000,
+  "embedding_provider": "local",
+  "embedding_model": "ruri-v3-30m",
+  "embedding_batch_size": 32,
+  "embedding_threads": 0
 }

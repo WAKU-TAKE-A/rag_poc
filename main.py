@@ -21,6 +21,12 @@ def non_negative_int(value):
         raise argparse.ArgumentTypeError("Value must be a non-negative integer.")
     return int_value
 
+def score_value(value):
+    float_value = float(value)
+    if not -1.0 <= float_value <= 1.0:
+        raise argparse.ArgumentTypeError("Score must be between -1.0 and 1.0.")
+    return float_value
+
 def heading_level(value):
     int_value = positive_int(value)
     if int_value > 6:
@@ -29,6 +35,7 @@ def heading_level(value):
 
 def parse_cmd(args):
     from src.parser import convert_to_markdown
+    failures = 0
     if os.path.isdir(args.file):
         patterns = ["*.pdf", "*.pptx", "*.md", "*.adoc"]
         files = []
@@ -36,8 +43,8 @@ def parse_cmd(args):
             files.extend(glob.glob(os.path.join(args.file, p)))
 
         if not files:
-            logger.info(f"No supported files found in directory: {args.file}")
-            return
+            logger.error(f"No supported files found in directory: {args.file}")
+            return 1
 
         logger.info(f"Found {len(files)} files to parse in directory: {args.file}")
         for f in files:
@@ -45,14 +52,18 @@ def parse_cmd(args):
                 convert_to_markdown(f)
             except Exception as e:
                 logger.error(f"Error parsing {f}: {e}")
+                failures += 1
     else:
         try:
             convert_to_markdown(args.file)
         except Exception as e:
             logger.error(f"Error parsing {args.file}: {e}")
+            failures += 1
+    return 1 if failures else 0
 
 def chunk_cmd(args):
     from src.chunker import chunk_markdown
+    failures = 0
     config = load_config()
     chunk_level = config.get("chunk_level", 2)
     chunk_max_chars = config.get("chunk_max_chars", 0)
@@ -62,8 +73,8 @@ def chunk_cmd(args):
     if os.path.isdir(args.file):
         files = glob.glob(os.path.join(args.file, "*.md"))
         if not files:
-            logger.info(f"No .md files found in directory: {args.file}")
-            return
+            logger.error(f"No .md files found in directory: {args.file}")
+            return 1
 
         logger.info(f"Found {len(files)} markdown files to chunk in directory: {args.file}")
         for f in files:
@@ -71,40 +82,53 @@ def chunk_cmd(args):
                 chunk_markdown(f, chunk_level=chunk_level, chunk_max_chars=chunk_max_chars)
             except Exception as e:
                 logger.error(f"Error chunking {f}: {e}")
+                failures += 1
     else:
         try:
             chunk_markdown(args.file, chunk_level=chunk_level, chunk_max_chars=chunk_max_chars)
         except Exception as e:
             logger.error(f"Error chunking {args.file}: {e}")
+            failures += 1
+    return 1 if failures else 0
 
 def embed_cmd(args):
     from src.embedder import embed_chunks
     from src.searcher import index_all_chunks
     files_embedded = False
+    failures = 0
 
     if os.path.isdir(args.file):
         files = glob.glob(os.path.join(args.file, "*.json"))
         if not files:
-            logger.info(f"No .json files found in directory: {args.file}")
-            return
+            logger.error(f"No .json files found in directory: {args.file}")
+            return 1
 
         logger.info(f"Found {len(files)} JSON files to embed in directory: {args.file}")
         for f in files:
             try:
                 if embed_chunks(f, force=args.force):
                     files_embedded = True
+                else:
+                    logger.error(f"Embedding failed for {f}")
+                    failures += 1
             except Exception as e:
                 logger.error(f"Error embedding {f}: {e}")
+                failures += 1
     else:
         try:
             if embed_chunks(args.file, force=args.force):
                 files_embedded = True
+            else:
+                logger.error(f"Embedding failed for {args.file}")
+                failures += 1
         except Exception as e:
             logger.error(f"Error embedding {args.file}: {e}")
+            failures += 1
 
     if files_embedded:
-        logger.info("Rebuilding search index after embedding updates...")
+        logger.info("Updating search index after embedding updates...")
         index_all_chunks()
+    return 1 if failures else 0
 
 def sync_cmd(args):
     from src.parser import convert_to_markdown, split_pdf
@@ -119,7 +143,8 @@ def sync_cmd(args):
     # 1. Handle Configuration Changes
     current_config_hash = calculate_dict_hash(config)
     last_config = tracker.state.get("config", {})
-    critical_keys = ["chunk_level", "chunk_max_chars", "do_ocr", "pdf_split_pages"]
+    critical_keys = ["chunk_level", "chunk_max_chars", "do_ocr", "pdf_split_pages",
+                     "embedding_provider", "embedding_model"]
     critical_changed = False
 
     if last_config:
@@ -130,7 +155,7 @@ def sync_cmd(args):
 
     if critical_changed and not getattr(args, "rebuild", False):
         logger.warning(
-            "Configuration affecting chunks/parsing has changed (e.g. chunk_level, chunk_max_chars, do_ocr, or pdf_split_pages). "
+            "Configuration affecting chunks/parsing/embedding has changed (e.g. chunk_level, chunk_max_chars, do_ocr, pdf_split_pages, embedding_provider, or embedding_model). "
             "If you want to regenerate existing files and rebuild the index, please run: sync --rebuild"
         )
 
@@ -151,7 +176,7 @@ def sync_cmd(args):
     input_dir = project_path("input")
     if not os.path.exists(input_dir):
         logger.error(f"Input directory '{input_dir}' does not exist.")
-        return
+        return 1
 
     patterns = ["*.pdf", "*.pptx", "*.md", "*.adoc"]
     current_input_files = []
@@ -183,6 +208,7 @@ def sync_cmd(args):
     # 3. Process New or Modified Files
     chunk_level = config.get("chunk_level", 2)
     files_processed = False
+    failures = 0
 
     for input_file in current_input_files:
         rel_input_file = os.path.relpath(input_file, config_module.PROJECT_ROOT)
@@ -236,6 +262,9 @@ def sync_cmd(args):
             embedded = False
             if chunk_path:
                 embedded = embed_chunks(chunk_path)
+            if not embedded:
+                # 埋め込み未完了。次回 sync で再試行されるが、今回の実行は失敗扱い
+                failures += 1
 
             rel_parsed_path = os.path.relpath(parsed_path, config_module.PROJECT_ROOT) if parsed_path else None
             rel_chunk_path = os.path.relpath(chunk_path, config_module.PROJECT_ROOT) if chunk_path else None
@@ -248,23 +277,39 @@ def sync_cmd(args):
             })
         except Exception as e:
             logger.error(f"Error processing {input_file}: {e}")
+            failures += 1
 
-    # 4. Rebuild Search Index
-    rel_current_input_files = [os.path.relpath(f, config_module.PROJECT_ROOT) for f in current_input_files]
-    if files_processed or len(tracked_files) != len(rel_current_input_files):
-        logger.info("Rebuilding search index (Whoosh & Qdrant) to reflect changes...")
-        index_all_chunks()
-    else:
-        logger.info("No files were changed. Index rebuild skipped.")
+    # 4. Update Search Index (incremental; no-op when nothing changed)
+    index_all_chunks(force_rebuild=bool(getattr(args, "rebuild", False)))
 
+    if failures:
+        logger.error(f"Sync completed with {failures} failure(s).")
+        return 1
     logger.info("Sync completed.")
+    return 0
 
 def search_cmd(args):
-    from src.searcher import search
-    try:
-        search(args.query)
-    except Exception as e:
-        logger.error(f"Error during search: {e}")
+    from src.searcher import search_detailed
+    result = search_detailed(
+        args.query,
+        limit=getattr(args, "limit", None),
+        candidates=getattr(args, "candidates", None),
+        bm25_only=getattr(args, "bm25_only", False),
+        min_score=getattr(args, "min_score", None),
+    )
+    if getattr(args, "json", False):
+        # stdout は純粋なJSONのみ（ログは stderr へ分離済み）
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif not result["hits"]:
+        print("該当する情報が見つかりませんでした。")
+    else:
+        for hit in result["hits"]:
+            section = " > ".join(hit["section_path"]) if hit["section_path"] else (hit["heading"] or "")
+            print(
+                f"{hit['rank']}. [{hit['source_file']}] {section} "
+                f"(score={hit['rrf_score']:.4f}, bm25={hit['bm25_rank']}, vector={hit['vector_rank']})"
+            )
+    return 0
 
 def config_cmd(args):
     config_path = project_path("config.json")
@@ -310,6 +355,18 @@ def config_cmd(args):
     if args.chunk_max_chars is not None:
         config["chunk_max_chars"] = args.chunk_max_chars
         updated = True
+    if getattr(args, "embedding_provider", None) is not None:
+        config["embedding_provider"] = args.embedding_provider
+        updated = True
+    if getattr(args, "embedding_model", None) is not None:
+        config["embedding_model"] = args.embedding_model
+        updated = True
+    if getattr(args, "search_candidates", None) is not None:
+        config["search_candidates"] = args.search_candidates
+        updated = True
+    if getattr(args, "min_vector_score", None) is not None:
+        config["min_vector_score"] = args.min_vector_score
+        updated = True
 
     if updated:
         with open(config_path, "w", encoding="utf-8") as f:
@@ -318,6 +375,7 @@ def config_cmd(args):
         logger.info("Changes will take effect on the next run.")
     else:
         logger.info(f"Current config: {config}")
+    return 0
 
 def split_cmd(args):
     from src.parser import split_pdf
@@ -331,30 +389,66 @@ def split_cmd(args):
         split_pdf(args.file, pages_per_file=pages_per_file)
     except Exception as e:
         logger.error(f"Error splitting PDF {args.file}: {e}")
+        return 1
+    return 0
+
+def eval_cmd(args):
+    from src.evaluator import evaluate, load_questions
+    questions = load_questions(args.file)
+    result = evaluate(
+        questions,
+        k=args.k,
+        bm25_only=getattr(args, "bm25_only", False),
+        min_score=getattr(args, "min_score", None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        recall = result["recall_at_k"]
+        mrr = result["mrr"]
+        print(f"questions: {result['questions']} (relevant: {result['relevant_questions']}, no-answer: {result['no_answer']['total']})")
+        print(f"Recall@{result['k']}: {recall:.3f}" if recall is not None else f"Recall@{result['k']}: n/a")
+        print(f"MRR: {mrr:.3f}" if mrr is not None else "MRR: n/a")
+        na = result["no_answer"]
+        if na["total"]:
+            print(f"No-answer accuracy: {na['correct']}/{na['total']} ({na['accuracy']:.3f})")
+        for r in result["results"]:
+            if r["relevant_count"]:
+                print(f"  rank={r['first_relevant_rank']} recall={r['recall']:.2f}  {r['query']}")
+            else:
+                mark = "OK" if r["no_answer_correct"] else "NG"
+                print(f"  no-answer {mark}  {r['query']}")
+    return 0
 
 def ask_cmd(args):
     from src.searcher import search
     from src.answerer import generate_answer, build_prompt
-    try:
-        hit_ids = search(args.query)
+    hit_ids = search(
+        args.query,
+        limit=getattr(args, "limit", None),
+        candidates=getattr(args, "candidates", None),
+        bm25_only=getattr(args, "bm25_only", False),
+        min_score=getattr(args, "min_score", None),
+    )
 
-        if not hit_ids:
-            print("\n該当する情報が見つかりませんでした。")
-            return
+    if not hit_ids:
+        print("\n該当する情報が見つかりませんでした。")
+        return 0
 
-        if args.dry_run:
-            prompt = build_prompt(args.query, hit_ids)
-            print(prompt)
-        else:
-            print("\n回答を生成中...")
-            answer = generate_answer(args.query, hit_ids)
+    if args.dry_run:
+        prompt = build_prompt(args.query, hit_ids)
+        if not prompt:
+            logger.error("検索ヒットはあるがコンテキストを読み込めませんでした。索引と chunks/ の不整合が疑われます。")
+            return 1
+        print(prompt)
+    else:
+        print("\n回答を生成中...")
+        answer = generate_answer(args.query, hit_ids)
 
-            print("\n=== 回答 ===")
-            print(answer)
-            print("============")
-
-    except Exception as e:
-        logger.error(f"Error during ask command: {e}")
+        print("\n=== 回答 ===")
+        print(answer)
+        print("============")
+    return 0
 
 def main():
     parser = argparse.ArgumentParser(description="RAG PoC CLI")
@@ -381,6 +475,11 @@ def main():
     # search cmd
     search_parser = subparsers.add_parser("search", help="Execute search")
     search_parser.add_argument("query", help="Search query string")
+    search_parser.add_argument("--limit", type=positive_int, help="Number of hits to return (overrides config search_limit)")
+    search_parser.add_argument("--candidates", type=positive_int, help="Candidates fetched per engine before RRF fusion (default: max(30, limit*5) or config search_candidates)")
+    search_parser.add_argument("--bm25-only", action="store_true", help="Skip vector search for this call (does not change config)")
+    search_parser.add_argument("--json", action="store_true", help="Print structured results as JSON to stdout")
+    search_parser.add_argument("--min-score", type=score_value, help="Minimum cosine similarity for vector-only hits (no-answer threshold; default: config min_vector_score)")
 
     # config cmd
     config_parser = subparsers.add_parser("config", help="Get/Set configuration")
@@ -396,6 +495,10 @@ def main():
     config_parser.add_argument("--search-limit", type=positive_int, help="Number of chunks to retrieve for search")
     config_parser.add_argument("--embed-workers", type=positive_int, help="Number of parallel workers for embedding")
     config_parser.add_argument("--chunk-max-chars", type=non_negative_int, help="Max characters per chunk (0=disabled, recommended: 1000)")
+    config_parser.add_argument("--embedding-provider", choices=['local', 'openai', 'none'], help="Embedding provider (local=ruri-v3 ONNX, no API key; openai; none=BM25 only)")
+    config_parser.add_argument("--embedding-model", help="Embedding model name (local: ruri-v3-30m)")
+    config_parser.add_argument("--search-candidates", type=positive_int, help="Candidates fetched per engine before RRF fusion")
+    config_parser.add_argument("--min-vector-score", type=score_value, help="Minimum cosine similarity for vector-only hits (no-answer threshold)")
 
     # split cmd
     split_parser = subparsers.add_parser("split", help="Split PDF into smaller files")
@@ -406,25 +509,37 @@ def main():
     ask_parser = subparsers.add_parser("ask", help="Search and generate answer using LLM (RAG)")
     ask_parser.add_argument("query", help="Question string")
     ask_parser.add_argument("--dry-run", action="store_true", help="Print prompt without calling LLM")
+    ask_parser.add_argument("--limit", type=positive_int, help="Number of hits to use as context (overrides config search_limit)")
+    ask_parser.add_argument("--candidates", type=positive_int, help="Candidates fetched per engine before RRF fusion")
+    ask_parser.add_argument("--bm25-only", action="store_true", help="Skip vector search for this call (does not change config)")
+    ask_parser.add_argument("--min-score", type=score_value, help="Minimum cosine similarity for vector-only hits (no-answer threshold)")
+
+    # eval cmd
+    eval_parser = subparsers.add_parser("eval", help="Measure Recall@k / MRR / no-answer accuracy with a questions JSONL file")
+    eval_parser.add_argument("--file", required=True, help="Path to questions JSONL (see examples/questions.jsonl)")
+    eval_parser.add_argument("--k", type=positive_int, default=7, help="Cutoff rank for Recall@k (default: 7)")
+    eval_parser.add_argument("--json", action="store_true", help="Print results as JSON to stdout")
+    eval_parser.add_argument("--bm25-only", action="store_true", help="Skip vector search during evaluation")
+    eval_parser.add_argument("--min-score", type=score_value, help="Minimum cosine similarity for vector-only hits (no-answer threshold)")
 
     args = parser.parse_args()
 
-    if args.command == "sync":
-        sync_cmd(args)
-    elif args.command == "parse":
-        parse_cmd(args)
-    elif args.command == "chunk":
-        chunk_cmd(args)
-    elif args.command == "embed":
-        embed_cmd(args)
-    elif args.command == "search":
-        search_cmd(args)
-    elif args.command == "config":
-        config_cmd(args)
-    elif args.command == "split":
-        split_cmd(args)
-    elif args.command == "ask":
-        ask_cmd(args)
+    commands = {
+        "sync": sync_cmd,
+        "parse": parse_cmd,
+        "chunk": chunk_cmd,
+        "embed": embed_cmd,
+        "search": search_cmd,
+        "config": config_cmd,
+        "split": split_cmd,
+        "ask": ask_cmd,
+        "eval": eval_cmd,
+    }
+    try:
+        return commands[args.command](args) or 0
+    except Exception as e:
+        logger.error(f"Error during {args.command} command: {e}")
+        return 1
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

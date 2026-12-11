@@ -1,5 +1,27 @@
 # 更新履歴
 
+## v0.10.0 (未リリース)
+- **ローカル埋め込みを既定化（APIキー不要）**:
+  - 埋め込みをプロバイダ抽象化（`src/embedding.py`）し、`embedding_provider` で `local`（既定）/ `openai`（任意）/ `none`（BM25のみ）を切り替え可能にした。
+  - `local` は日本語埋め込みモデル ruri-v3-30m の ONNX 版（256次元、約147MB）を onnxruntime + tokenizers で直接実行する。文書に `検索文書: `、クエリに `検索クエリ: ` プレフィックスを付与し、mean pooling + L2正規化、長さ順ソート＋バッチ推論を行う。
+  - モデルは初回利用時に Hugging Face から `models/` へ取得し、固定リビジョンと SHA-256 で検証する。キャッシュ先は環境変数 `RAG_POC_MODEL_DIR` で変更可能。
+  - OpenAI 埋め込みはバッチAPI送信に変更し、`openai` / `python-dotenv` を任意依存（`requirements-openai.txt`）へ分離。キーなし・未導入でも検索が動くよう遅延インポート化した。
+- **埋め込みメタデータの記録と不一致検出**:
+  - チャンクJSONに `embedding_model` を記録し、スキップ判定を「埋め込み存在かつモデル一致」の場合のみにした。モデル切替時は自動で再埋め込みされる。
+  - 索引構築時に `index_meta.json`（プロバイダ・モデル・次元・日時）を書き、`ensure_indexes_ready` で設定との不一致を検出したら再構築する。モデル不一致の埋め込みはベクトル索引に入れず警告する。
+  - Qdrant の次元直書き（1536）をプロバイダの `dim` から取得するよう変更。
+  - `sync` の要再構築警告の対象に `embedding_provider` / `embedding_model` を追加。`config` コマンドに `--embedding-provider` / `--embedding-model` を追加。
+- **依存関係にバージョン範囲を設定**し、テストを拡充（プレフィックス・pooling・モデル不一致・次元伝播。Windowsパス前提のテストをOS非依存化）。
+- **候補プールの拡大**: BM25・ベクトルとも `search_limit` 件しか取得していなかったのを、各エンジンから候補数（config `search_candidates`、既定35件）取得して RRF 融合し上位 `search_limit` 件を返す形に変更。デバッグJSONにも候補数を記録。
+- **呼び出しごとパラメータ**: `search` / `ask` に `--limit` / `--candidates` / `--bm25-only`（設定を書き換えずベクトル検索をスキップ）を追加。`config --search-candidates` も追加。
+- **`search --json` と出典付きコンテキスト**: `search --json` で出典（source_file・見出し・section_path）・各エンジン順位・RRFスコア付きの構造化JSONを stdout に出力（ログは stderr）。通常出力も順位・出典の一覧を表示するようになった。`ask --dry-run` のプロンプトにも各コンテキスト先頭に出典行を付与。
+- **終了コード契約**: 全コマンドが終了コードを返すようになった（正常0、失敗1、引数エラー2）。例外を握りつぶして0で終わる経路を解消し、バッチ処理の一部失敗も終了コードに反映する。検索ヒット0件は正常（0）。
+- **AGENTS.md を追加**: AIエージェント向けの利用ガイド（--json契約、終了コード、プライバシー、再構築要否）。
+- **検索品質の測定 (`eval`)**: 質問JSONL（`examples/questions.jsonl` 形式）で Recall@k / MRR / 該当なし判定の正誤を測る `eval` コマンドを追加。正解指定は chunk_id より `source_file` + `heading` を推奨（chunk_id は挿入でずれるため）。サンプル文書・質問一式を `examples/` に同梱。
+- **「該当なし」判定**: BM25ヒットはキーワード一致を根拠に残し、ベクトルのみでヒットしてコサイン類似度が `min_vector_score`（既定0.82）未満のチャンクを除外する。既定値は examples 文書群での実測（関連クエリ正解 0.870〜0.932、無関係クエリ最上位 0.761〜0.790）に基づく。`search --json` の hits に `vector_score` / `bm25_score` を追加し、`--min-score` で呼び出しごとに上書き可能。全件除外されれば hits 空（該当なし）で終了コード0。
+- **索引の差分更新**: `index_meta.json` に索引マニフェスト（chunk_id → テキストハッシュ＋埋め込み情報、スキーマ版付き）を保持し、追加・変更・削除されたチャンクだけ Whoosh（update_document / delete_by_term）と Qdrant（upsert / delete）に反映する。変更がなければ索引更新は走らない。スキーマ版・プロバイダ・モデル・次元の不一致や `sync --rebuild` 時は全再構築にフォールバック。500チャンク合成条件の実測で全再構築 約2.6秒に対し、5件変更の差分更新 約0.44秒、変更なし 約0.23秒。
+- **Whoosh を whoosh3 フォークへ乗り換え**: 原版 Whoosh は2016年が最終リリースで保守停止のため、保守継続フォーク whoosh3（import名は `whoosh` のまま）へ変更。旧 Whoosh 2.7.4 で作った索引を whoosh3 で開いて検索・更新・削除できることを確認済み（索引の作り直し不要）。代替候補（SQLite FTS5 等）の検討メモを `docs/whoosh_alternatives.md` に追加。
+
 ## v0.9.7 (2026-05-24)
 - **パスと設定のポータビリティ向上（カレントディレクトリ依存の解消）**:
   - スクリプト実行時のカレントワーキングディレクトリに関係なく、スクリプトの配置位置から自動でプロジェクトルートを検出し、設定ファイル `config.json` やログファイルをロード・生成する共通モジュール (`src/config.py`) を実装。

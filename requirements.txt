@@ -1,8 +1,11 @@
-docling
-whoosh
-qdrant-client
-openai
-pydantic
-python-dotenv
-janome
-pypdf
+# RAG PoC CLI 本体依存。OpenAI を使う場合のみ requirements-openai.txt も入れる。
+docling>=2.0
+whoosh3>=3.54,<4
+janome>=0.5.2,<0.6
+qdrant-client>=1.20,<2
+pydantic>=2.14,<3
+pypdf>=7.3,<8
+onnxruntime>=1.32,<2
+tokenizers>=0.23,<1
+huggingface_hub>=2.7,<3
+numpy>=2.5,<3
