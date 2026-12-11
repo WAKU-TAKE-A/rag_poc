@@ -33,3 +33,7 @@ input/*
 
 # Local planning/workflow documents
 plan/
+
+# Local embedding model cache / index metadata
+models/
+index_meta.json

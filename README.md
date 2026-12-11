@@ -1,4 +1,4 @@
-# RAG PoC CLI (v0.9.7)
+# RAG PoC CLI (v0.10.0 未リリース)
 
 本プロジェクトは、RAG (Retrieval Augmented Generation) の内部処理を可視化・説明可能にすることを目的とした、CLI（コマンドライン）ベースのPoC（概念実証）環境です。
 
@@ -12,21 +12,27 @@
 - **柔軟な入力**: 各コマンドは、単一のファイルだけでなく、**フォルダを指定しての一括処理（バッチ処理）**にも対応しています。
 - **可視化**: 検索結果のヒット理由や、各エンジンのスコア（またはヒット有無）をデバッグJSONとして出力します。
 - **省メモリ設計**: デフォルトでは重いOCR処理をオフにしており、巨大なPDFは自動（または手動）で分割して処理することが可能です。
-- **回答生成 (RAG)**: 検索結果を元に、LLM（OpenAI）が事実に基づいた回答を生成します。
+- **ローカル埋め込みが既定**: 日本語埋め込みモデル ruri-v3-30m（ONNX版）をローカル実行します。APIキー不要・課金なし・文書を外部送信しません。初回のみモデル（約147MB）をダウンロードします。
+- **回答生成 (RAG、任意)**: 検索結果を元に、LLM（OpenAI）が回答を生成します。こちらはAPIキーが必要です。AIエージェントから使う場合は `--dry-run` でプロンプトだけを受け取り、回答生成はエージェント側に任せる使い方を想定しています。
 - **パス・設定のポータビリティ (CWD非依存)**: 実行ディレクトリ（カレントディレクトリ）に関わらず、スクリプトの配置場所からプロジェクトルートを自動検出し、設定や同期状態を動的に解決します。同期状態ファイルのパス情報も相対パスで管理されるため、ディレクトリの移動時にも高い移植性を持ちます。
 - **AIエージェント統合用ドライラン**: `ask` コマンドに `--dry-run` フラグを指定することで、外部のLLMやAIエージェント（`claude code` や `codex` など）にそのまま流し込める形式の「プロンプトのみ」を標準出力（stdout）に出力できます。
+- **AIエージェント向け検索契約**: `search --json` で出典・順位・スコア付きの構造化JSONを stdout に出力します（ログは stderr）。終了コードは正常0・失敗1（ヒット0件は正常）。エージェント向けの詳細は [AGENTS.md](AGENTS.md) を参照してください。
+- **「該当なし」判定**: BM25ヒットは残し、ベクトルのみでヒットしてコサイン類似度が `min_vector_score`（既定0.82）未満のチャンクを除外します。無関係な質問ではヒット0件になります。
+- **索引の差分更新**: 索引マニフェストと比較し、追加・変更・削除されたチャンクだけを Whoosh / Qdrant に反映します。変更がなければ索引更新は走りません。
+- **検索品質の測定 (`eval`)**: 質問JSONLで Recall@k / MRR / 該当なし判定の正誤を測れます。サンプル一式は `examples/` にあります。
 
 ## システム構成
 
 - **文書解析 (Parse)**: [Docling](https://github.com/DS4SD/docling) (PDF, PPTX などを Markdown に変換)
 - **チャンク化 (Chunk)**: Markdown の見出し（Heading）ベースの独自ロジック
-- **キーワード検索 (BM25)**: [Whoosh](https://whoosh.readthedocs.io/) + [Janome](https://mocobeta.github.io/janome/)
-- **ベクトル検索 (Vector)**: [Qdrant](https://qdrant.tech/) (ローカルファイルモード) + OpenAI `text-embedding-3-small`
-- **回答生成 (Generation)**: OpenAI `gpt-4o-mini`
+- **キーワード検索 (BM25)**: [whoosh3](https://pypi.org/project/whoosh3/)（Whoosh の保守継続フォーク、import名は `whoosh`）+ [Janome](https://mocobeta.github.io/janome/)。代替候補の検討メモは [docs/whoosh_alternatives.md](docs/whoosh_alternatives.md)
+- **ベクトル検索 (Vector)**: [Qdrant](https://qdrant.tech/) (ローカルファイルモード) + ローカル埋め込み [ruri-v3-30m](https://huggingface.co/cl-nagoya/ruri-v3-30m)（256次元、ONNX版を onnxruntime で実行）
+- **埋め込みプロバイダ**: `embedding_provider` で `local`（既定）/ `openai`（任意、要APIキー）/ `none`（BM25のみ）を切り替えられます
+- **回答生成 (Generation、任意)**: OpenAI `gpt-4o-mini`
 
 ## ハイブリッド検索とRRF (Reciprocal Rank Fusion)
 
-本システムは、検索精度を高めるため、キーワード検索（BM25）とベクトル検索（OpenAI Embeddings + Qdrant）によるハイブリッド検索を採用しています。
+本システムは、検索精度を高めるため、キーワード検索（BM25）とベクトル検索（ローカル埋め込み + Qdrant）によるハイブリッド検索を採用しています。
 
 両エンジンの検索結果をマージ・順位付けするために **RRF (Reciprocal Rank Fusion)** スコアを使用しています。RRFは、各エンジンにおける順位をもとに、以下の式で総合スコアを計算します。
 
@@ -50,7 +56,7 @@ graph TD
     subgraph sync_sub ["データ同期 (sync)"]
         A["input/ フォルダ"] -->|検知| B["パース: Docling"]
         B -->|Markdown| C["チャンク化: Heading基準"]
-        C -->|JSON| D["埋め込み (ベクトル化): OpenAI"]
+        C -->|JSON| D["埋め込み (ベクトル化): ruri-v3-30m (ローカル)"]
         D -->|ベクトル| E[(Qdrant)]
         C -->|テキスト| F[(Whoosh)]
     end
@@ -58,7 +64,7 @@ graph TD
     subgraph ask_sub ["質問・回答生成 (ask)"]
         G["ユーザーの質問"] -->|クエリ| H["検索処理"]
         H -->|キーワード検索| F
-        H -->|ベクトル化: OpenAI| E
+        H -->|ベクトル化: ローカル| E
         F -->|ヒット| I["マージ・並び替え"]
         E -->|ヒット| I
         I -->|上位コンテキスト| J["回答生成: OpenAI (gpt-4o-mini)"]
@@ -78,6 +84,8 @@ project/
 ├ src/                 # 各処理のソースコード
 ├ plan/                # 仕様書や計画書
 ├ qdrant_data/         # Qdrantのローカルデータベース
+├ models/              # ローカル埋め込みモデルのキャッシュ（初回に自動取得）
+├ index_meta.json      # 索引の埋め込みモデル・次元の記録
 ├ config.json          # システム設定ファイル
 └ main.py              # CLIエントリポイント
 ```
@@ -98,10 +106,19 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-### 2. 環境変数の設定
-ベクトル検索および回答生成（OpenAI）を使用する場合、プロジェクトルートに `.env` ファイルを作成し、OpenAIのAPIキーを設定してください。
+### 2. 埋め込みモデルについて（既定はキー不要）
+既定の `embedding_provider: "local"` では API キーは不要です。初回の埋め込み・検索時に、日本語埋め込みモデル ruri-v3-30m の ONNX 版（約147MB）を Hugging Face から `models/` にダウンロードし、SHA-256 を検証してから使います。以後はオフラインで動作します。キャッシュ先は環境変数 `RAG_POC_MODEL_DIR` で変更できます。
+
+モデルは文書側に `検索文書: `、クエリ側に `検索クエリ: ` というプレフィックスを付けて埋め込む仕様です（プログラム内部で自動付与します）。
+
+OpenAI の埋め込みや回答生成を使う場合のみ、任意依存を入れてキーを設定してください。
+
+```bash
+python -m pip install -r requirements-openai.txt
+```
 
 ```text
+# プロジェクトルートの .env
 OPENAI_API_KEY=your_openai_api_key_here
 ```
 
@@ -124,6 +141,17 @@ OPENAI_API_KEY=your_openai_api_key_here
 
 > [!WARNING]
 > チャンク最大文字数（`chunk_max_chars`）やチャンク見出しレベル（`chunk_level`）などの、チャンク化・パース処理に関わる重要な設定を変更した場合、`sync` コマンドの実行時に設定が変更された旨の警告メッセージが表示されます。この場合は、変更した設定値を既存のチャンクに反映させるため、必ず `--rebuild` フラグを指定して同期処理を再実行してください。
+
+### 検索 (`search`)
+検索結果を順位・出典付きで表示します。各エンジンからは候補数（`search_candidates`、既定35件）を取得してRRF融合し、上位 `search_limit` 件（既定7件）を返します。
+
+```bash
+.\.venv\Scripts\python.exe main.py search "Http通信の仕様"
+.\.venv\Scripts\python.exe main.py search "Http通信の仕様" --json --limit 5
+.\.venv\Scripts\python.exe main.py search "Http通信の仕様" --bm25-only
+```
+
+`--json` は出典（ファイル名・見出しパス）・各エンジン順位・RRFスコアを含むJSONを標準出力に出します。`--limit` / `--candidates` / `--bm25-only` は呼び出しごとの指定で、設定ファイルは書き換わりません。
 
 ### 質問と回答生成 (`ask`)
 質問を入力すると、検索と回答生成を自動で行います。
@@ -167,6 +195,38 @@ OPENAI_API_KEY=your_openai_api_key_here
 .\.venv\Scripts\python.exe main.py embed chunks/
 ```
 
+## 検索品質の測定 (`eval`)
+
+質問と正解チャンクの対応を JSONL で用意すると、検索品質を数値で測れます。
+チャンク設定や閾値（`min_vector_score`）を変えたときの判断材料にしてください。
+
+```bash
+.\.venv\Scripts\python.exe main.py eval --file examples/questions.jsonl
+.\.venv\Scripts\python.exe main.py eval --file examples/questions.jsonl --json
+```
+
+入力形式は1行1質問で、正解は `source_file` + `heading` 指定を推奨します
+（`chunk_id` 指定も可能ですが、チャンク挿入でずれるため非推奨）。
+`relevant` が空の行は「該当なしが正解」の質問として扱われます。
+
+```json
+{"query": "降水時に身を守る携帯品の選び方", "relevant": [{"source_file": "kurashi.md", "heading": "傘の選び方"}]}
+{"query": "量子コンピュータの誤り訂正の仕組み", "relevant": []}
+```
+
+自分の文書で評価セットを作る場合は、代表的な見出しを10〜20件選び、本文の言葉を
+そのまま使わない言い換え質問を書いて、文書にない話題の質問を数件混ぜてください。
+`examples/` のサンプル文書で試す場合は、`examples/*.md` を `parsed/` にコピーして
+`chunk parsed/` → `embed chunks/` の順に実行してから `eval` を回します。
+
+### 「該当なし」判定の閾値について
+
+ruri-v3-30m は無関係な質問でもコサイン類似度 0.76 前後が出ます。`examples/` の
+文書群での実測では、関連クエリの正解チャンクが 0.870〜0.932、無関係クエリの
+最上位チャンクが 0.761〜0.790 でした。既定値 0.82 はこの帯域の間を保守的に
+取った値です。文書群が変われば分布も変わるため、`eval` で測って
+`config --min-vector-score` や検索時の `--min-score` で調整してください。
+
 ## 設定の変更 (`config`)
 プロンプトや温度、検索件数などを変更できます。
 
@@ -177,12 +237,22 @@ OPENAI_API_KEY=your_openai_api_key_here
 # 検索取得件数を10件に変更
 .\.venv\Scripts\python.exe main.py config --search-limit 10
 
+# RRF融合前の候補取得件数を50件に変更
+.\.venv\Scripts\python.exe main.py config --search-candidates 50
+
+# 該当なし判定の閾値を変更（ベクトルのみヒットの類似度下限）
+.\.venv\Scripts\python.exe main.py config --min-vector-score 0.82
+
 # AIの温度（ランダム性）を0.7に上げる
 .\.venv\Scripts\python.exe main.py config --llm-temperature 0.7
 
 # 1チャンクの最大文字数を1500文字に設定（0で無効）
 .\.venv\Scripts\python.exe main.py config --chunk-max-chars 1500
+
+# 埋め込みプロバイダを切り替え（local=既定 / openai / none=BM25のみ）
+.\.venv\Scripts\python.exe main.py config --embedding-provider none
 ```
+埋め込みプロバイダやモデルを変更した場合は、次回 `sync` 時に警告が出ます。チャンクに記録された `embedding_model` と現行設定が一致しない埋め込みは自動で再埋め込みされ、ベクトル索引からも除外されるため、黙って混在することはありません。確実に揃えたい場合は `sync --rebuild` を実行してください。
 ## トラブルシューティング
 
 ### 検索時に `WARNING: Chunk ID ... not found in loaded chunks` が出る場合
@@ -200,20 +270,10 @@ OPENAI_API_KEY=your_openai_api_key_here
 
 ---
 
-## セキュリティとエンタープライズ展開（本番化）について
+## セキュリティとデータの扱い
 
-本PoC環境を実際の業務データや機密文書に適用する際の、セキュリティと本番化の展望について説明します。
+既定構成（ローカル埋め込み）では、文書本文・クエリとも外部へ送信されません。外部通信は初回のモデルダウンロード（Hugging Face）のみです。ダウンロードしたモデルファイルは、コードに固定したリビジョンと SHA-256 で検証してから使用します。なお ONNX 版モデルは第三者による変換版です。
 
-### 1. データのプライバシーについて（APIの規約）
-本プロジェクトで使用している **OpenAI API** は、無料版のChatGPT等とは異なり、**送信されたデータ（プロンプトやドキュメントの内容）をOpenAIがAIモデルの学習に使用することはありません。** デフォルトで高いプライバシーが確保されています。
+`embedding_provider` を `openai` にした場合や、`ask` の回答生成を使った場合は、文書・クエリが OpenAI API へ送信されます。OpenAI API は送信データをモデルの学習に使用しないとされていますが、機密文書では既定のローカル構成、または `none`（BM25のみ）を使ってください。
 
-### 2. さらなる閉領域（セキュアな環境）での運用
-より厳格なセキュリティ要件（社外へのデータ送信の完全な禁止、専用線接続など）が求められる場合は、以下の構成への移行が可能です。
-
-- **Azure OpenAI Service への移行**:
-  - Microsoftのセキュアなクラウド環境内でOpenAIモデルを動かす方法です。多くの日本企業で「本番の閉領域RAG」として採用されています。
-  - 本システムのソースコードは、エンドポイント等の設定を少し変更するだけでAzure OpenAIに切り替え可能です。
-- **ローカルLLM / ローカルEmbedding への移行**:
-  - 外部APIを一切叩かず、自社サーバー内のGPU等で完全に完結させる構成です。
-  - 検索エンジン（Whoosh/Qdrant）はすでにローカルで動いているため、LLMやEmbedding部分を `SentenceTransformers` 等に置き換えることで実現可能です。
-
+Azure OpenAI 等の別エンドポイントへの移行は現時点では未対応です（対応にはプロバイダ実装の追加が必要です）。

@@ -1,0 +1,4 @@
+# 任意依存: embedding_provider='openai' または ask の回答生成を使う場合のみ。
+# 既定のローカル埋め込み (ruri-v3-30m) では不要。
+openai>=3.66,<4
+python-dotenv>=1.2,<2

@@ -17,6 +17,7 @@ class FakeQdrantClient:
     def __init__(self):
         self.collection_exists = False
         self.points = []
+        self.vectors_config = None
 
     def delete_collection(self, collection_name):
         self.collection_exists = False
@@ -24,6 +25,10 @@ class FakeQdrantClient:
 
     def create_collection(self, collection_name, vectors_config):
         self.collection_exists = True
+        self.vectors_config = vectors_config
+
+    def close(self):
+        pass
 
     def upsert(self, collection_name, points):
         self.collection_exists = True
@@ -89,11 +94,11 @@ class RagPocRegressionTests(unittest.TestCase):
              patch("src.searcher.index_all_chunks"):
             main.sync_cmd(args)
             state = json.loads(Path("sync_state.json").read_text(encoding="utf-8"))
-            self.assertEqual(state["files"]["input\\doc.md"]["status"], "chunked")
+            self.assertEqual(state["files"][os.path.normpath("input/doc.md")]["status"], "chunked")
 
             main.sync_cmd(args)
             state = json.loads(Path("sync_state.json").read_text(encoding="utf-8"))
-            self.assertEqual(state["files"]["input\\doc.md"]["status"], "embedded")
+            self.assertEqual(state["files"][os.path.normpath("input/doc.md")]["status"], "embedded")
 
     def test_index_all_chunks_rebuilds_whoosh_without_duplicates(self):
         chunk_payload = [
@@ -116,6 +121,14 @@ class RagPocRegressionTests(unittest.TestCase):
         with patch("src.searcher.get_qdrant_client", return_value=fake_qdrant):
             searcher.index_all_chunks()
             searcher.index_all_chunks()
+
+        # 既定プロバイダは local (ruri-v3-30m, 256次元)。embedding_model 記録の
+        # ない旧形式の埋め込みはベクトル索引に入らない。
+        self.assertEqual(fake_qdrant.vectors_config.size, 256)
+        self.assertEqual(fake_qdrant.points, [])
+        meta = json.loads(Path("index_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["embedding_provider"], "local")
+        self.assertEqual(meta["dim"], 256)
 
         ix = open_dir("whoosh_index")
         with ix.searcher() as searcher_instance:
@@ -153,20 +166,21 @@ class RagPocRegressionTests(unittest.TestCase):
         fake_qdrant = FakeQdrantClient()
         fake_qdrant.collection_exists = True
 
+        fake_embedder = MagicMock()
+        fake_embedder.model_id = "local:fake"
+        fake_embedder.dim = 256
+        fake_embedder.embed_query.return_value = [0.1] * 256
+
         with patch("src.searcher.ensure_indexes_ready") as ensure_indexes_ready, \
              patch("src.searcher.open_dir", return_value=FakeIndex()), \
              patch("src.searcher.QueryParser") as query_parser_cls, \
              patch("src.searcher.Tokenizer") as tokenizer_cls, \
-             patch("src.searcher.OpenAI") as openai_cls, \
-             patch("src.searcher.get_qdrant_client", return_value=fake_qdrant), \
-             patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+             patch("src.searcher.get_embedder", return_value=fake_embedder), \
+             patch("src.searcher.get_qdrant_client", return_value=fake_qdrant):
             query_parser_cls.return_value.parse.return_value = "parsed-query"
             tokenizer_cls.return_value.tokenize.return_value = [
                 type("Token", (), {"surface": "hello"})()
             ]
-            openai_cls.return_value.embeddings.create.return_value = MagicMock(
-                data=[MagicMock(embedding=[0.1] * 1536)]
-            )
             fake_qdrant.query_points = MagicMock(
                 return_value=MagicMock(
                     points=[
@@ -241,12 +255,16 @@ class RagPocRegressionTests(unittest.TestCase):
 
             output = stdout_capture.getvalue()
 
-            mock_search.assert_called_once_with("test query?")
+            mock_search.assert_called_once_with(
+                "test query?", limit=None, candidates=None, bm25_only=False, min_score=None
+            )
             mock_openai_cls.assert_not_called()
 
             self.assertNotIn("===", output)
             self.assertIn("This is test context for dry-run.", output)
             self.assertIn("test query?", output)
+            # 出典（source_file / section_path）がコンテキスト先頭に付く
+            self.assertIn("[出典: doc.md / h1]", output)
 
     def test_sync_state_absolute_paths_compatibility(self):
         from src.state import StateTracker
@@ -327,7 +345,7 @@ class RagPocRegressionTests(unittest.TestCase):
             main.sync_cmd(args)
 
             mock_warn.assert_any_call(
-                "Configuration affecting chunks/parsing has changed (e.g. chunk_level, chunk_max_chars, do_ocr, or pdf_split_pages). "
+                "Configuration affecting chunks/parsing/embedding has changed (e.g. chunk_level, chunk_max_chars, do_ocr, pdf_split_pages, embedding_provider, or embedding_model). "
                 "If you want to regenerate existing files and rebuild the index, please run: sync --rebuild"
             )
 
