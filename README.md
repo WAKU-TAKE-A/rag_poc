@@ -17,9 +17,12 @@
 - **パス・設定のポータビリティ (CWD非依存)**: 実行ディレクトリ（カレントディレクトリ）に関わらず、スクリプトの配置場所からプロジェクトルートを自動検出し、設定や同期状態を動的に解決します。同期状態ファイルのパス情報も相対パスで管理されるため、ディレクトリの移動時にも高い移植性を持ちます。
 - **AIエージェント統合用ドライラン**: `ask` コマンドに `--dry-run` フラグを指定することで、外部のLLMやAIエージェント（`claude code` や `codex` など）にそのまま流し込める形式の「プロンプトのみ」を標準出力（stdout）に出力できます。
 - **AIエージェント向け検索契約**: `search --json` で出典・順位・スコア付きの構造化JSONを stdout に出力します（ログは stderr）。終了コードは正常0・失敗1（ヒット0件は正常）。エージェント向けの詳細は [AGENTS.md](AGENTS.md) を参照してください。
-- **「該当なし」判定**: BM25ヒットは残し、ベクトルのみでヒットしてコサイン類似度が `min_vector_score`（既定0.82）未満のチャンクを除外します。無関係な質問ではヒット0件になります。
+- **「該当なし」判定**: BM25ヒットは残し、ベクトルのみでヒットしてコサイン類似度が `min_vector_score`（既定0.84、コーパス依存のため `eval` で再測定）未満のチャンクを除外します。無関係な質問ではヒット0件になります。
 - **索引の差分更新**: 索引マニフェストと比較し、追加・変更・削除されたチャンクだけを Whoosh / Qdrant に反映します。変更がなければ索引更新は走りません。
 - **検索品質の測定 (`eval`)**: 質問JSONLで Recall@k / MRR / 該当なし判定の正誤を測れます。サンプル一式は `examples/` にあります。
+- **軽量検索・一括検索・本文取得**: `search --summary` は本文の代わりにスニペット（先頭120字）だけを返し、`search --batch FILE` は複数クエリをモデル1回ロードで処理してJSON配列を返します。必要な本文は `get <chunk_id>...` で取得します。エージェントはまず `--summary --batch` で候補を眺め、必要なチャンクだけ `get` するのが推奨手順です。
+- **並列パース**: `sync` のパース段階はファイル単位で並列化されます（`parse_workers`、既定0=自動 `min(3, cpu//2)`。10コアなら3）。ワーカー1つで約2GBのメモリを使うため、16GB機では3並列までを自動既定とし、メモリが厳しい環境では `config --parse-workers 1` にしてください。Docling の Converter はプロセス内で再利用されます。
+- **見出しのみチャンクの抑制**: 本文がなく見出し行だけのチャンクは単独で残さず、見出しテキストを次チャンク冒頭（末尾なら前チャンク末尾）へ結合します。本文のある短いチャンクは落としません。
 
 ## システム構成
 
@@ -128,7 +131,7 @@ OPENAI_API_KEY=your_openai_api_key_here
 
 ### 🌟 推奨：一括同期コマンド (`sync`)
 `input/` フォルダにドキュメントを配置し、以下のコマンドを実行するだけで、全自動で追加・変更されたファイルのみを処理し、検索可能な状態にします。
-※巨大なPDFが含まれる場合、ページ数に応じて自動的に分割（`split`）処理が走ります。
+※巨大なPDFが含まれる場合、ページ数に応じて自動的に分割（`split`）処理が走ります（`pdf_split_pages=0` で無効化）。パースは `parse_workers`（既定0=自動、最大3）で並列化されます。
 
 ```bash
 .\.venv\Scripts\python.exe main.py sync
@@ -149,6 +152,11 @@ OPENAI_API_KEY=your_openai_api_key_here
 .\.venv\Scripts\python.exe main.py search "Http通信の仕様"
 .\.venv\Scripts\python.exe main.py search "Http通信の仕様" --json --limit 5
 .\.venv\Scripts\python.exe main.py search "Http通信の仕様" --bm25-only
+# 軽量版（スニペットのみ）→ 必要な本文だけ get
+.\.venv\Scripts\python.exe main.py search "Http通信の仕様" --json --summary
+.\.venv\Scripts\python.exe main.py get doc.md-chunk-3 --json
+# 複数クエリ一括（1行1クエリのテキスト、または {"query": "..."} のJSONL）
+.\.venv\Scripts\python.exe main.py search --batch queries.txt --summary
 ```
 
 `--json` は出典（ファイル名・見出しパス）・各エンジン順位・RRFスコアを含むJSONを標準出力に出します。`--limit` / `--candidates` / `--bm25-only` は呼び出しごとの指定で、設定ファイルは書き換わりません。
@@ -223,8 +231,10 @@ OPENAI_API_KEY=your_openai_api_key_here
 
 ruri-v3-30m は無関係な質問でもコサイン類似度 0.76 前後が出ます。`examples/` の
 文書群での実測では、関連クエリの正解チャンクが 0.870〜0.932、無関係クエリの
-最上位チャンクが 0.761〜0.790 でした。既定値 0.82 はこの帯域の間を保守的に
-取った値です。文書群が変われば分布も変わるため、`eval` で測って
+最上位チャンクが 0.761〜0.790 でした。その後の実コーパス（2,276チャンク、
+関連25問・無関係10問）での再測定では、関連正解が 0.827〜0.927、無関係最上位が
+0.782〜0.816（＋見出しのみチャンク起因の外れ値）だったため、既定値を 0.84 に
+引き上げました。閾値はコーパス依存で分布が変わるため、`eval` で再測定して
 `config --min-vector-score` や検索時の `--min-score` で調整してください。
 
 ## 設定の変更 (`config`)
@@ -241,13 +251,19 @@ ruri-v3-30m は無関係な質問でもコサイン類似度 0.76 前後が出�
 .\.venv\Scripts\python.exe main.py config --search-candidates 50
 
 # 該当なし判定の閾値を変更（ベクトルのみヒットの類似度下限）
-.\.venv\Scripts\python.exe main.py config --min-vector-score 0.82
+.\.venv\Scripts\python.exe main.py config --min-vector-score 0.84
 
 # AIの温度（ランダム性）を0.7に上げる
 .\.venv\Scripts\python.exe main.py config --llm-temperature 0.7
 
 # 1チャンクの最大文字数を1500文字に設定（0で無効）
 .\.venv\Scripts\python.exe main.py config --chunk-max-chars 1500
+
+# 並列パースのワーカー数（0=自動 min(3, cpu//2)。ワーカーあたり約2GB、16GB機では3並列まで）
+.\.venv\Scripts\python.exe main.py config --parse-workers 3
+
+# PDF自動分割の無効化（分割なし一括パース。600ページ級はメモリ監視しながら試行）
+.\.venv\Scripts\python.exe main.py config --split-pages 0
 
 # 埋め込みプロバイダを切り替え（local=既定 / openai / none=BM25のみ）
 .\.venv\Scripts\python.exe main.py config --embedding-provider none

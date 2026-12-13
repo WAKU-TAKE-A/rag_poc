@@ -24,12 +24,26 @@ from src.logger import logger
 INDEX_SCHEMA_VERSION = 2
 
 # ベクトルのみでヒットしたチャンクを残すコサイン類似度の下限（既定）。
-# examples/ のサンプル文書群での実測（ruri-v3-30m、関連10問/無関係4問）:
-#   関連クエリの正解チャンク: 0.870〜0.932（中央値 0.911）
-#   無関係クエリの最上位チャンク: 0.761〜0.790（中央値 0.780）
-# 無関係でも 0.76 前後が出るため、絶対閾値はこの帯域を避けて 0.82 とする。
-# 文書群が変われば分布も変わるので、eval コマンドで測って調整すること。
-DEFAULT_MIN_VECTOR_SCORE = 0.82
+# 実測（ruri-v3-30m）:
+#   examples/ サンプル: 関連正解 0.870〜0.932、無関係最上位 0.761〜0.790
+#   実コーパス（2,276チャンク、関連25問/無関係10問）:
+#     関連正解 0.827〜0.927（Top-35候補内は 0.850〜0.927）
+#     無関係最上位 0.782〜0.816＋外れ値 0.838 / 0.866（後者は見出しのみ
+#     チャンク起因で、チャンク化側の結合で抑制済み）
+# 無関係でも 0.78 前後が出るため、既定は 0.84 とする。閾値はコーパス依存で
+# 分布が変わるので、eval コマンドで再測定して調整すること。
+DEFAULT_MIN_VECTOR_SCORE = 0.84
+
+
+_tokenizer = None
+
+
+def _get_tokenizer():
+    """Janome Tokenizer は辞書ロードを伴うためプロセス内で再利用する。"""
+    global _tokenizer
+    if _tokenizer is None:
+        _tokenizer = Tokenizer()
+    return _tokenizer
 
 
 def get_qdrant_client():
@@ -128,7 +142,7 @@ def _write_index_meta(config, embedder, manifest, vector_count):
 
 def _rebuild_index(config, embedder, chunk_map, manifest):
     """Whoosh と Qdrant を作り直す（従来動作）。"""
-    t = Tokenizer()
+    t = _get_tokenizer()
     whoosh_dir = project_path("whoosh_index")
     if os.path.exists(whoosh_dir):
         shutil.rmtree(whoosh_dir)
@@ -182,7 +196,7 @@ def _incremental_index(embedder, chunk_map, manifest, old_manifest):
         if manifest[cid]["text_hash"] != old_manifest[cid]["text_hash"]
     ]
     if added or text_changed or deleted:
-        t = Tokenizer()
+        t = _get_tokenizer()
         ix = open_dir(project_path("whoosh_index"))
         writer = ix.writer()
         for cid in deleted:
@@ -443,7 +457,7 @@ def _load_chunk_map(hit_ids):
 
 
 def search_detailed(query_str: str, limit=None, candidates=None, bm25_only=False,
-                    min_score=None):
+                    min_score=None, _ensure_index=True):
     """検索し、出典付きの構造化結果を返す（search --json の中身）。
 
     各エンジンから candidates 件ずつ取得して RRF 融合し、上位 limit 件を返す。
@@ -468,9 +482,10 @@ def search_detailed(query_str: str, limit=None, candidates=None, bm25_only=False
         f"bm25_only={bm25_only}, min_vector_score={min_score}"
     )
 
-    ensure_indexes_ready(embedder=embedder)
+    if _ensure_index:
+        ensure_indexes_ready(embedder=embedder)
 
-    t = Tokenizer()
+    t = _get_tokenizer()
     tokenized_query = " ".join(token.surface for token in t.tokenize(query_str))
     logger.info(f"Tokenized query for BM25: '{tokenized_query}'")
 
@@ -621,3 +636,69 @@ def search(query_str: str, limit=None, candidates=None, bm25_only=False,
         min_score=min_score,
     )
     return [hit["chunk_id"] for hit in result["hits"]]
+
+
+SNIPPET_CHARS = 120
+
+
+def summarize_result(result, snippet_chars=SNIPPET_CHARS):
+    """search_detailed の結果を軽量版にする（本文 text → snippet）。
+
+    エージェントが候補を眺める段階では本文全文は不要で、出力量が
+    トークン消費と切り詰め再読込の主因になるため。必要な本文は
+    get_chunks(chunk_id) で取得する想定。
+    """
+    hits = []
+    for hit in result["hits"]:
+        text = hit.get("text", "") or ""
+        snippet = " ".join(text.split())[:snippet_chars]
+        summary = {k: v for k, v in hit.items() if k != "text"}
+        summary["snippet"] = snippet
+        summary["snippet_truncated"] = len(" ".join(text.split())) > snippet_chars
+        hits.append(summary)
+    summarized = {k: v for k, v in result.items() if k != "hits"}
+    summarized["summary"] = True
+    summarized["hits"] = hits
+    return summarized
+
+
+def get_chunks(chunk_ids):
+    """chunk_id 指定でチャンク本文を取得する。
+
+    戻り値: {"chunks": [...入力順...], "missing": [見つからないID...]}
+    埋め込みベクトルは含めない。
+    """
+    chunk_map = _load_chunk_map(list(chunk_ids))
+    chunks = []
+    missing = []
+    for chunk_id in chunk_ids:
+        chunk = chunk_map.get(chunk_id)
+        if chunk is None:
+            missing.append(chunk_id)
+            continue
+        chunks.append(
+            {
+                "chunk_id": chunk.get("chunk_id"),
+                "source_file": chunk.get("source_file"),
+                "heading": chunk.get("heading"),
+                "section_path": chunk.get("section_path", []),
+                "text": chunk.get("text", ""),
+            }
+        )
+    return {"chunks": chunks, "missing": missing}
+
+
+def search_batch(queries, limit=None, candidates=None, bm25_only=False,
+                 min_score=None, summary=False):
+    """複数クエリを1プロセスで処理する（モデル・索引確認は1回だけ）。
+
+    戻り値: search_detailed 結果のリスト（入力順）。summary=True なら軽量版。
+    """
+    results = []
+    for i, query in enumerate(queries):
+        result = search_detailed(
+            query, limit=limit, candidates=candidates, bm25_only=bm25_only,
+            min_score=min_score, _ensure_index=(i == 0),
+        )
+        results.append(summarize_result(result) if summary else result)
+    return results

@@ -40,7 +40,7 @@ def parse_cmd(args):
         patterns = ["*.pdf", "*.pptx", "*.md", "*.adoc"]
         files = []
         for p in patterns:
-            files.extend(glob.glob(os.path.join(args.file, p)))
+            files.extend(sorted(glob.glob(os.path.join(args.file, p))))
 
         if not files:
             logger.error(f"No supported files found in directory: {args.file}")
@@ -71,7 +71,7 @@ def chunk_cmd(args):
         chunk_level = args.level
 
     if os.path.isdir(args.file):
-        files = glob.glob(os.path.join(args.file, "*.md"))
+        files = sorted(glob.glob(os.path.join(args.file, "*.md")))
         if not files:
             logger.error(f"No .md files found in directory: {args.file}")
             return 1
@@ -98,7 +98,7 @@ def embed_cmd(args):
     failures = 0
 
     if os.path.isdir(args.file):
-        files = glob.glob(os.path.join(args.file, "*.json"))
+        files = sorted(glob.glob(os.path.join(args.file, "*.json")))
         if not files:
             logger.error(f"No .json files found in directory: {args.file}")
             return 1
@@ -181,7 +181,7 @@ def sync_cmd(args):
     patterns = ["*.pdf", "*.pptx", "*.md", "*.adoc"]
     current_input_files = []
     for p in patterns:
-        current_input_files.extend(glob.glob(os.path.join(input_dir, p)))
+        current_input_files.extend(sorted(glob.glob(os.path.join(input_dir, p))))
     current_input_files = [os.path.normpath(f) for f in current_input_files]
 
     # 2. Handle Deletions
@@ -205,12 +205,15 @@ def sync_cmd(args):
 
             tracker.remove_file_record(tracked_file)
 
-    # 3. Process New or Modified Files
-    chunk_level = config.get("chunk_level", 2)
+    # 3. Plan: 処理対象を決める（未変更スキップ・巨大PDFの自動分割）
+    #    パースだけを並列化し、チャンク化・埋め込み・状態更新は入力順に
+    #    逐次行うことで、差分syncの状態管理と結果の決定論を保つ。
     files_processed = False
     failures = 0
-
-    for input_file in current_input_files:
+    tasks = []  # [(input_file, rel_input_file, current_hash)]
+    queue = list(current_input_files)
+    while queue:
+        input_file = queue.pop(0)
         rel_input_file = os.path.relpath(input_file, config_module.PROJECT_ROOT)
         current_hash = calculate_file_hash(input_file)
         record = tracker.get_file_record(rel_input_file)
@@ -230,33 +233,54 @@ def sync_cmd(args):
             logger.info(f"Skipping unchanged file: {input_file}")
             continue
 
-        # Auto-split large PDFs if they exceed the split size
+        # Auto-split large PDFs if they exceed the split size.
+        # pdf_split_pages=0 は自動分割の無効化（分割なし一括パース）。
         if input_file.lower().endswith(".pdf"):
             try:
-                from pypdf import PdfReader
-                reader = PdfReader(input_file)
-                total_pages = len(reader.pages)
-
                 pages_per_file = config.get("pdf_split_pages", 20)
-
-                if total_pages > pages_per_file:
-                    logger.warning(f"{input_file} has {total_pages} pages, exceeding split size of {pages_per_file}. Auto-splitting...")
-                    from src.parser import split_pdf
-                    new_parts = split_pdf(input_file, pages_per_file=pages_per_file)
-                    # Add new parts to the list to be processed in the current loop
-                    current_input_files.extend([os.path.normpath(p) for p in new_parts])
-                    logger.info(f"Auto-split completed. Added {len(new_parts)} parts to processing queue. Skipping original file.")
-                    continue
+                pages_per_file = int(pages_per_file) if pages_per_file is not None else 20
+                if pages_per_file > 0:
+                    from pypdf import PdfReader
+                    reader = PdfReader(input_file)
+                    total_pages = len(reader.pages)
+                    if total_pages > pages_per_file:
+                        logger.warning(f"{input_file} has {total_pages} pages, exceeding split size of {pages_per_file}. Auto-splitting...")
+                        new_parts = split_pdf(input_file, pages_per_file=pages_per_file)
+                        queue.extend([os.path.normpath(p) for p in new_parts])
+                        logger.info(f"Auto-split completed. Added {len(new_parts)} parts to processing queue. Skipping original file.")
+                        continue
             except Exception as e:
                 logger.error(f"Error checking page count or splitting {input_file}: {e}")
 
-        logger.info(f"Processing new or modified file: {input_file}")
-        files_processed = True
-        try:
-            parsed_path = convert_to_markdown(input_file)
-            if not parsed_path:
-                continue
+        tasks.append((input_file, rel_input_file, current_hash))
 
+    # 3b. Parse: ファイル単位で並列化（ワーカーごとに Converter を再利用）
+    from src.parser import convert_files_parallel, resolve_parse_workers
+    configured_workers = getattr(args, "parse_workers", None)
+    if configured_workers is None:
+        configured_workers = config.get("parse_workers", 0)
+    workers = resolve_parse_workers(configured_workers)
+    workers = min(workers, len(tasks)) if tasks else 1
+    if tasks:
+        files_processed = True
+        logger.info(f"Processing {len(tasks)} file(s) with parse_workers={workers}.")
+    if workers > 1:
+        parse_results = convert_files_parallel([t[0] for t in tasks], workers)
+    else:
+        parse_results = []
+        for input_file, _rel, _hash in tasks:
+            try:
+                parse_results.append((input_file, convert_to_markdown(input_file), None))
+            except Exception as e:
+                parse_results.append((input_file, None, f"{type(e).__name__}: {e}"))
+
+    # 3c. Finalize: 入力順にチャンク化・埋め込み・状態更新（逐次・決定論）
+    for (input_file, rel_input_file, current_hash), (_f, parsed_path, parse_error) in zip(tasks, parse_results):
+        if parse_error is not None or not parsed_path:
+            logger.error(f"Error processing {input_file}: {parse_error or 'parse returned no output'}")
+            failures += 1
+            continue
+        try:
             chunk_path = chunk_markdown(parsed_path, chunk_level=chunk_level, chunk_max_chars=chunk_max_chars)
 
             embedded = False
@@ -288,8 +312,63 @@ def sync_cmd(args):
     logger.info("Sync completed.")
     return 0
 
+def _load_batch_queries(path):
+    """--batch ファイルを読む。1行1クエリ（テキスト）または JSONL
+    （{"query": "..."}）の混在可。空行は無視する。"""
+    queries = []
+    with open(path, "r", encoding="utf-8") as f:
+        for lineno, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("{"):
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError as e:
+                    raise ValueError(f"{path}:{lineno}: JSONとして読めません: {e}") from e
+                query = item.get("query") if isinstance(item, dict) else None
+                if not isinstance(query, str) or not query.strip():
+                    raise ValueError(f"{path}:{lineno}: 'query'（文字列）が必要です")
+                queries.append(query)
+            else:
+                queries.append(line)
+    if not queries:
+        raise ValueError(f"{path}: クエリが1件もありません")
+    return queries
+
+
+def _print_search_result(result, summary=False):
+    if not result["hits"]:
+        print("該当する情報が見つかりませんでした。")
+        return
+    for hit in result["hits"]:
+        section = " > ".join(hit["section_path"]) if hit["section_path"] else (hit["heading"] or "")
+        print(
+            f"{hit['rank']}. [{hit['source_file']}] {section} "
+            f"(score={hit['rrf_score']:.4f}, bm25={hit['bm25_rank']}, vector={hit['vector_rank']})"
+        )
+        if summary:
+            print(f"   {hit.get('snippet', '')}")
+
+
 def search_cmd(args):
-    from src.searcher import search_detailed
+    from src.searcher import search_batch, search_detailed, summarize_result
+    summary = getattr(args, "summary", False)
+    batch_path = getattr(args, "batch", None)
+    if batch_path:
+        # 複数クエリ一括: モデルロードと索引確認は1回だけ。出力はJSON配列。
+        queries = _load_batch_queries(batch_path)
+        results = search_batch(
+            queries,
+            limit=getattr(args, "limit", None),
+            candidates=getattr(args, "candidates", None),
+            bm25_only=getattr(args, "bm25_only", False),
+            min_score=getattr(args, "min_score", None),
+            summary=summary,
+        )
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+        return 0
+
     result = search_detailed(
         args.query,
         limit=getattr(args, "limit", None),
@@ -297,19 +376,33 @@ def search_cmd(args):
         bm25_only=getattr(args, "bm25_only", False),
         min_score=getattr(args, "min_score", None),
     )
+    if summary:
+        result = summarize_result(result)
     if getattr(args, "json", False):
         # stdout は純粋なJSONのみ（ログは stderr へ分離済み）
         print(json.dumps(result, ensure_ascii=False, indent=2))
-    elif not result["hits"]:
-        print("該当する情報が見つかりませんでした。")
     else:
-        for hit in result["hits"]:
-            section = " > ".join(hit["section_path"]) if hit["section_path"] else (hit["heading"] or "")
-            print(
-                f"{hit['rank']}. [{hit['source_file']}] {section} "
-                f"(score={hit['rrf_score']:.4f}, bm25={hit['bm25_rank']}, vector={hit['vector_rank']})"
-            )
+        _print_search_result(result, summary=summary)
     return 0
+
+
+def get_cmd(args):
+    """chunk_id 指定で本文を取得する。見つからないIDがあれば終了コード1。"""
+    from src.searcher import get_chunks
+    result = get_chunks(args.chunk_ids)
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        for chunk in result["chunks"]:
+            section = " > ".join(chunk["section_path"]) if chunk["section_path"] else (chunk["heading"] or "")
+            print(f"[{chunk['source_file']}] {section} ({chunk['chunk_id']})")
+            print(chunk["text"])
+            print()
+    if result["missing"]:
+        logger.error(f"Chunk ID not found: {', '.join(result['missing'])}")
+        return 1
+    return 0
+
 
 def config_cmd(args):
     config_path = project_path("config.json")
@@ -367,6 +460,9 @@ def config_cmd(args):
     if getattr(args, "min_vector_score", None) is not None:
         config["min_vector_score"] = args.min_vector_score
         updated = True
+    if getattr(args, "parse_workers", None) is not None:
+        config["parse_workers"] = args.parse_workers
+        updated = True
 
     if updated:
         with open(config_path, "w", encoding="utf-8") as f:
@@ -400,6 +496,7 @@ def eval_cmd(args):
         k=args.k,
         bm25_only=getattr(args, "bm25_only", False),
         min_score=getattr(args, "min_score", None),
+        candidates=getattr(args, "candidates", None),
     )
     if getattr(args, "json", False):
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -457,6 +554,7 @@ def main():
     # sync cmd
     sync_parser = subparsers.add_parser("sync", help="Automatically process new/modified/deleted files in input/")
     sync_parser.add_argument("--rebuild", action="store_true", help="Force full re-process of all files")
+    sync_parser.add_argument("--parse-workers", type=non_negative_int, help="Parallel parse workers (0=auto: min(3, cpu//2); overrides config parse_workers)")
 
     # parse cmd
     parse_parser = subparsers.add_parser("parse", help="Convert PDF/PPTX to Markdown (Supports file or directory)")
@@ -474,7 +572,9 @@ def main():
 
     # search cmd
     search_parser = subparsers.add_parser("search", help="Execute search")
-    search_parser.add_argument("query", help="Search query string")
+    search_parser.add_argument("query", nargs="?", help="Search query string (omit when using --batch)")
+    search_parser.add_argument("--summary", action="store_true", help="Lightweight output: snippet instead of full text (with --json / --batch)")
+    search_parser.add_argument("--batch", metavar="FILE", help="File with one query per line (text or JSONL); prints a JSON array")
     search_parser.add_argument("--limit", type=positive_int, help="Number of hits to return (overrides config search_limit)")
     search_parser.add_argument("--candidates", type=positive_int, help="Candidates fetched per engine before RRF fusion (default: max(30, limit*5) or config search_candidates)")
     search_parser.add_argument("--bm25-only", action="store_true", help="Skip vector search for this call (does not change config)")
@@ -486,7 +586,7 @@ def main():
     config_parser.add_argument("--max-size", type=positive_int, help="Max log file size in bytes")
     config_parser.add_argument("--backup-count", type=positive_int, help="Backup file count")
     config_parser.add_argument("--ocr", choices=['true', 'false'], help="Enable/Disable OCR (true/false)")
-    config_parser.add_argument("--split-pages", type=positive_int, help="Pages per split PDF file")
+    config_parser.add_argument("--split-pages", type=non_negative_int, help="Pages per split PDF file (0=disable auto-split in sync)")
     config_parser.add_argument("--chunk-level", type=heading_level, help="Heading level to chunk at")
     config_parser.add_argument("--llm-model", help="OpenAI model for answer generation")
     config_parser.add_argument("--llm-temperature", type=float, help="Temperature for answer generation")
@@ -499,6 +599,7 @@ def main():
     config_parser.add_argument("--embedding-model", help="Embedding model name (local: ruri-v3-30m)")
     config_parser.add_argument("--search-candidates", type=positive_int, help="Candidates fetched per engine before RRF fusion")
     config_parser.add_argument("--min-vector-score", type=score_value, help="Minimum cosine similarity for vector-only hits (no-answer threshold)")
+    config_parser.add_argument("--parse-workers", type=non_negative_int, help="Parallel parse workers for sync (0=auto: min(3, cpu//2); ~2GB RAM per worker, so 3 max auto on 16GB machines)")
 
     # split cmd
     split_parser = subparsers.add_parser("split", help="Split PDF into smaller files")
@@ -521,8 +622,17 @@ def main():
     eval_parser.add_argument("--json", action="store_true", help="Print results as JSON to stdout")
     eval_parser.add_argument("--bm25-only", action="store_true", help="Skip vector search during evaluation")
     eval_parser.add_argument("--min-score", type=score_value, help="Minimum cosine similarity for vector-only hits (no-answer threshold)")
+    eval_parser.add_argument("--candidates", type=positive_int, help="Candidates fetched per engine before RRF fusion (overrides config search_candidates)")
+
+    # get cmd
+    get_parser = subparsers.add_parser("get", help="Fetch chunk text by chunk_id")
+    get_parser.add_argument("chunk_ids", nargs="+", help="Chunk ID(s) from search results")
+    get_parser.add_argument("--json", action="store_true", help="Print structured results as JSON to stdout")
 
     args = parser.parse_args()
+
+    if args.command == "search" and bool(args.query) == bool(args.batch):
+        parser.error("search requires exactly one of QUERY or --batch FILE")
 
     commands = {
         "sync": sync_cmd,
@@ -534,6 +644,7 @@ def main():
         "split": split_cmd,
         "ask": ask_cmd,
         "eval": eval_cmd,
+        "get": get_cmd,
     }
     try:
         return commands[args.command](args) or 0
