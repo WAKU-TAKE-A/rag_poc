@@ -25,8 +25,13 @@ python main.py search --batch queries.txt --summary  # 複数クエリ一括（J
 python main.py ask "質問" --dry-run          # 出典付きコンテキスト入りプロンプトを取得
 ```
 
-文書は `input/` に置きます（PDF / PPTX / MD / AsciiDoc）。中間成果物は
-`parsed/`（Markdown）、`chunks/`（チャンクJSON）、`retrieval_debug/`（検索デバッグJSON）に残ります。
+文書は `input/` に置きます（PDF / PPTX / MD / AsciiDoc）。サブフォルダは既定で
+1階層下まで取り込みます（`input_depth`、0=直下のみ、2以上で深く、-1=無制限。
+`sync --input-depth N` で呼び出しごとに上書き可）。隠しファイル・隠しフォルダと
+シンボリックリンクは対象外です。中間成果物は `parsed/`（Markdown）、
+`chunks/`（チャンクJSON）、`retrieval_debug/`（検索デバッグJSON）に残り、
+サブフォルダ内ファイルは相対パスをミラー配置します
+（`input/sub/doc.pdf` → `parsed/sub/doc.md` → `chunks/sub/doc.json`）。
 
 ## search --json 契約
 
@@ -58,6 +63,8 @@ stdout には純粋なJSONのみが出ます（ログは stderr）。形式:
 - `bm25_rank` / `vector_rank` と `bm25_score` / `vector_score` は、そのエンジンで
   ヒットしなければ `null`。`vector_score` はコサイン類似度です。
 - ページ番号はメタデータにないため含まれません。出典は `source_file` と `section_path` で示してください。
+  サブフォルダ内ファイルの `source_file` / `chunk_id` には相対パスが入ります
+  （例: `sub/doc.md` / `sub/doc.md-chunk-1`、区切りは `/`）。直下ファイルは従来どおりです。
 - ヒット0件は正常終了で `"hits": []` です。「該当なし」判定として、BM25ヒットは
   キーワード一致を根拠に残し、ベクトルのみでヒットして類似度が `min_vector_score`
   （既定0.84）未満のチャンクは除外されます。無関係な質問では hits が空になるのが正常です。
@@ -124,6 +131,9 @@ python main.py eval --file examples/questions.jsonl --json   # 機械可読
 `parse_workers`（既定0=自動 `min(3, cpu//2)`、`sync --parse-workers N` で明示指定可）は
 パース並列数で、ワーカー1つで約2GBのメモリを使います。16GB機では自動は3並列までです。`pdf_split_pages=0` は
 自動分割の無効化（分割なし一括パース）で、巨大PDFではメモリ監視が必要です。
+`input_depth`（既定1）は再構築不要です。depthを浅くして範囲外になった既存ファイルは
+削除扱いにせず、生成物・索引を保持して警告します（検索には残ります）。
+索引から外したい場合はファイルを削除するか、depthを戻してから削除してください。
 索引自体は差分更新されます（追加・変更・削除されたチャンクだけ反映、変更なしなら更新なし）。
 `sync --rebuild` は索引の全再構築も強制します。
 

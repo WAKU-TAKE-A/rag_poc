@@ -26,6 +26,7 @@
   - Docling の DocumentConverter をプロセス内キャッシュして再利用（合成60ページ実測で約18%短縮・ピークメモリ減）。
   - `sync` のパースをファイル単位で並列化（`parse_workers` 既定0=自動 `min(3, cpu//2)`（16GB機想定で上限3）、`sync --parse-workers` / `config --parse-workers`。ワーカーあたり約2GB）。計画→並列パース→入力順の逐次確定とし、差分sync・失敗時終了コード・決定論を維持。`pdf_split_pages=0` で自動分割を無効化できるよう明確化（既定は20のまま）。
   - 軽量検索 `search --summary`（スニペット120字）、複数クエリ一括 `search --batch FILE`（モデル1回ロード、JSON配列）、本文取得 `get <chunk_id>...`（欠落IDは `missing`＋終了コード1）を追加。1000字チャンク×7件想定で出力は約78%減。`eval --candidates` も追加し候補数の検証を可能にした。
+- **`input/` サブフォルダ対応**: `input_depth`（既定1=1階層下まで、0=直下のみ、-1=無制限、`sync --input-depth` / `config --input-depth`）でサブフォルダ内の文書も取り込む。`parsed/`・`chunks/` は相対パスをミラー配置し、`source_file` / `chunk_id` に相対パス（`/`区切り）を含めるため別フォルダの同名ファイルが衝突しない（直下ファイルのIDは不変）。PDF自動分割のパートは元ファイルと同じサブフォルダへ出力。隠しファイル・隠しフォルダとシンボリックリンクは対象外。depthを浅くして範囲外になった既存ファイルは削除扱いにせず保持して警告する。
 - **Whoosh を whoosh3 フォークへ乗り換え**: 原版 Whoosh は2016年が最終リリースで保守停止のため、保守継続フォーク whoosh3（import名は `whoosh` のまま）へ変更。旧 Whoosh 2.7.4 で作った索引を whoosh3 で開いて検索・更新・削除できることを確認済み（索引の作り直し不要）。代替候補（SQLite FTS5 等）の検討メモを `docs/whoosh_alternatives.md` に追加。
 
 ## v0.9.7 (2026-05-24)

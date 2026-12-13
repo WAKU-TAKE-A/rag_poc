@@ -79,9 +79,9 @@ def _whoosh_schema():
 
 
 def _load_all_chunks():
-    """chunks/*.json を読み、chunk_id -> チャンク の辞書を返す（後勝ち）。"""
+    """chunks/**/*.json を読み、chunk_id -> チャンク の辞書を返す（後勝ち）。"""
     chunk_map = {}
-    for file_path in sorted(glob.glob(project_path("chunks/*.json"))):
+    for file_path in sorted(glob.glob(project_path("chunks/**/*.json"), recursive=True)):
         with open(file_path, "r", encoding="utf-8") as f:
             chunks = json.load(f)
         for chunk in chunks:
@@ -244,7 +244,7 @@ def _incremental_index(embedder, chunk_map, manifest, old_manifest):
 
 
 def index_all_chunks(embedder=None, force_rebuild=False):
-    """chunks/*.json の内容を Whoosh (BM25) と Qdrant (ベクトル) 索引に反映する。
+    """chunks/**/*.json の内容を Whoosh (BM25) と Qdrant (ベクトル) 索引に反映する。
 
     index_meta.json のマニフェスト（chunk_id -> テキストハッシュ＋埋め込み情報）と
     現在のチャンクを比較し、追加・変更・削除だけを差分反映する。変更がなければ
@@ -434,10 +434,10 @@ def _resolve_min_score(config, min_score):
 
 
 def _load_chunk_map(hit_ids):
-    """chunks/*.json から hit_ids に対応するチャンクメタデータを引く。"""
+    """chunks/**/*.json から hit_ids に対応するチャンクメタデータを引く。"""
     remaining = set(hit_ids)
     chunk_map = {}
-    for file_path in glob.glob(project_path("chunks/*.json")):
+    for file_path in glob.glob(project_path("chunks/**/*.json"), recursive=True):
         if not remaining:
             break
         try:

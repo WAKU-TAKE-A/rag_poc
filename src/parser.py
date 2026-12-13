@@ -6,6 +6,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 from src.logger import logger
 from src.config import load_config, project_path
+from src.input_scan import is_within
 
 # DocumentConverter は生成のたびにレイアウト解析モデル等をロードするため、
 # プロセス内で再利用する（実測: 分割パースで約18%短縮、ピークメモリも減少）。
@@ -37,9 +38,16 @@ def convert_to_markdown(input_path: str, output_dir: str = "parsed") -> str:
     md_content = result.document.export_to_markdown()
 
     abs_output_dir = project_path(output_dir) if not os.path.isabs(output_dir) else output_dir
-    os.makedirs(abs_output_dir, exist_ok=True)
     filename = os.path.basename(input_path)
     name, _ = os.path.splitext(filename)
+    # input/ 配下のファイルは相対パスをミラー配置する
+    # （input/sub/doc.pdf -> parsed/sub/doc.md）。別フォルダの同名ファイルが
+    # 衝突しない。直下ファイルは従来どおり parsed/doc.md。
+    input_root = project_path("input")
+    if is_within(input_path, input_root):
+        rel_dir = os.path.dirname(os.path.relpath(os.path.abspath(input_path), input_root))
+        abs_output_dir = os.path.join(abs_output_dir, rel_dir)
+    os.makedirs(abs_output_dir, exist_ok=True)
     output_path = os.path.join(abs_output_dir, f"{name}.md")
 
     with open(output_path, "w", encoding="utf-8") as f:
@@ -110,6 +118,12 @@ def split_pdf(input_path: str, pages_per_file: int = 20, output_dir: str = "inpu
     output_files = []
 
     abs_output_dir = project_path(output_dir) if not os.path.isabs(output_dir) else output_dir
+    # input/ 配下のPDFは、パートを元ファイルと同じサブフォルダへ出す。
+    # 別フォルダの同名PDFのパート同士が衝突せず、sync の列挙範囲
+    # （input_depth）にも元ファイルと同じ深さで入る。
+    input_root = project_path("input")
+    if is_within(input_path, input_root):
+        abs_output_dir = os.path.dirname(os.path.abspath(input_path))
     os.makedirs(abs_output_dir, exist_ok=True)
 
     for start in range(0, total_pages, pages_per_file):

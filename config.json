@@ -17,5 +17,6 @@
   "embedding_model": "ruri-v3-30m",
   "embedding_batch_size": 32,
   "embedding_threads": 0,
-  "parse_workers": 0
+  "parse_workers": 0,
+  "input_depth": 1
 }
