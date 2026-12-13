@@ -90,6 +90,48 @@ def _recursive_split(text: str, current_level: int, max_level: int, max_chars: i
     # 見出しレベルを使い切った場合、文字数で強制分割（最終フォールバック）
     return _split_text_by_chars(text, max_chars)
 
+def _is_heading_only(text: str) -> bool:
+    """本文がなく見出し行だけのテキストか。
+
+    空行は無視する。本文のある短いチャンク（注意書き等）は False になり、
+    決して抑制対象にならない。
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return bool(lines) and all(re.match(r"^#{1,6}\s+\S", line) for line in lines)
+
+
+def _merge_heading_only_chunks(chunks: list[dict]) -> list[dict]:
+    """見出しのみのチャンクを単独で残さず、隣のチャンクへ結合する。
+
+    見出しテキスト自体は情報なので捨てない。次チャンクがあればその冒頭へ、
+    文書末尾なら前チャンクの末尾へ付ける。文書全体が見出しのみなら保持する。
+    chunk_id は元のものを維持する（結合で消えた番号は欠番になるが一意性は保たれる）。
+    """
+    if len(chunks) <= 1:
+        return chunks
+    merged = []
+    pending = []  # 次チャンク冒頭へ付ける見出しテキスト
+    for chunk in chunks:
+        if _is_heading_only(chunk["text"]):
+            pending.append(chunk["text"].strip())
+            continue
+        if pending:
+            chunk = dict(chunk)
+            chunk["text"] = "\n\n".join(pending + [chunk["text"].strip()])
+            pending = []
+        merged.append(chunk)
+    if pending:
+        if merged:
+            merged[-1] = dict(merged[-1])
+            merged[-1]["text"] = "\n\n".join(
+                [merged[-1]["text"].strip()] + pending
+            )
+        else:
+            # 全チャンクが見出しのみ: 情報保持のため元のまま返す
+            return chunks
+    return merged
+
+
 def chunk_markdown(md_path: str, output_dir: str = "chunks", chunk_level: int = 2, chunk_max_chars: int = 0) -> str:
     logger.info(f"Chunking {md_path} at heading level {chunk_level}...")
     if chunk_max_chars > 0:
@@ -155,7 +197,9 @@ def chunk_markdown(md_path: str, output_dir: str = "chunks", chunk_level: int = 
             current_text.append(line)
             
     save_chunk()
-    
+
+    chunks = _merge_heading_only_chunks(chunks)
+
     os.makedirs(abs_output_dir, exist_ok=True)
     name, _ = os.path.splitext(filename)
     output_path = os.path.join(abs_output_dir, f"{name}.json")

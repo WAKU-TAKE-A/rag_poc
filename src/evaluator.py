@@ -59,7 +59,7 @@ def _is_relevant(hit, entry):
     return heading is None or hit.get("heading") == heading
 
 
-def evaluate(questions, k=7, bm25_only=False, min_score=None, search_fn=None):
+def evaluate(questions, k=7, bm25_only=False, min_score=None, candidates=None, search_fn=None):
     """質問リストを検索して Recall@k / MRR / 該当なし判定を測る。
 
     search_fn はテスト用の差し替え口（既定は search_detailed）。
@@ -69,7 +69,8 @@ def evaluate(questions, k=7, bm25_only=False, min_score=None, search_fn=None):
     if search_fn is None:
         def search_fn(query):
             return search_detailed(
-                query, limit=k, bm25_only=bm25_only, min_score=min_score
+                query, limit=k, candidates=candidates,
+                bm25_only=bm25_only, min_score=min_score
             )
 
     results = []
@@ -130,6 +131,7 @@ def evaluate(questions, k=7, bm25_only=False, min_score=None, search_fn=None):
 
     return {
         "k": k,
+        "candidates": candidates,
         "questions": len(questions),
         "relevant_questions": len(recalls),
         "recall_at_k": sum(recalls) / len(recalls) if recalls else None,
