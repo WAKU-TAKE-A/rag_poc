@@ -38,7 +38,7 @@ def _load_context_chunks(hit_ids: list[str]) -> list[dict]:
     remaining_ids = set(hit_ids)
     chunk_map = {}
 
-    for file_path in glob.glob(project_path("chunks/*.json")):
+    for file_path in glob.glob(project_path("chunks/**/*.json"), recursive=True):
         if not remaining_ids:
             break
 

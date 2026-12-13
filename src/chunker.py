@@ -4,6 +4,7 @@ import re
 from src.models import ChunkMetadata
 from src.logger import logger
 from src.config import project_path
+from src.input_scan import is_within, relative_posix
 
 def _split_text_by_chars(text: str, max_chars: int) -> list[str]:
     """長すぎるテキストを句点（。）や改行で分割する最終フォールバック。"""
@@ -148,6 +149,17 @@ def chunk_markdown(md_path: str, output_dir: str = "chunks", chunk_level: int = 
     chunk_counter = 1
     
     filename = os.path.basename(md_path)
+    # parsed/ 配下なら相対パスを識別子にする（parsed/sub/doc.md ->
+    # source_file="sub/doc.md", chunk_id="sub/doc.md-chunk-1"）。
+    # 直下は従来どおり "doc.md" / "doc.md-chunk-1" で後方互換。
+    # parsed/ 外のファイルは従来どおりファイル名のみ。
+    parsed_root = project_path("parsed")
+    if is_within(md_path, parsed_root):
+        source_file = relative_posix(os.path.abspath(md_path), parsed_root)
+        rel_dir = os.path.dirname(os.path.relpath(os.path.abspath(md_path), parsed_root))
+    else:
+        source_file = filename
+        rel_dir = ""
     
     heading_pattern = re.compile(r"^(#{1,6})\s+(.*)$")
     
@@ -169,8 +181,8 @@ def chunk_markdown(md_path: str, output_dir: str = "chunks", chunk_level: int = 
             for i, sub_text in enumerate(sub_texts):
                 suffix = f"-{i+1}" if len(sub_texts) > 1 else ""
                 chunk = ChunkMetadata(
-                    chunk_id=f"{filename}-chunk-{chunk_counter}{suffix}",
-                    source_file=filename,
+                    chunk_id=f"{source_file}-chunk-{chunk_counter}{suffix}",
+                    source_file=source_file,
                     heading=current_heading,
                     heading_level=len(current_path) if current_path else 0,
                     section_path=current_path.copy(),
@@ -200,6 +212,8 @@ def chunk_markdown(md_path: str, output_dir: str = "chunks", chunk_level: int = 
 
     chunks = _merge_heading_only_chunks(chunks)
 
+    # parsed/ の相対パスを chunks/ へミラー配置（同名衝突回避）
+    abs_output_dir = os.path.join(abs_output_dir, rel_dir)
     os.makedirs(abs_output_dir, exist_ok=True)
     name, _ = os.path.splitext(filename)
     output_path = os.path.join(abs_output_dir, f"{name}.json")

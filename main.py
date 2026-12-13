@@ -1,7 +1,6 @@
 import argparse
 import sys
 import os
-import glob
 import json
 # Imports from src are deferred to function level to allow running without heavy dependencies.
 from src.logger import logger
@@ -27,6 +26,18 @@ def score_value(value):
         raise argparse.ArgumentTypeError("Score must be between -1.0 and 1.0.")
     return float_value
 
+def input_depth_value(value):
+    from src.input_scan import validate_input_depth
+    try:
+        return validate_input_depth(int(value))
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            "input_depth must be an integer >= -1 (0=top only, 1=one level, -1=unlimited).")
+
+def _configured_input_depth(config):
+    from src.input_scan import DEFAULT_INPUT_DEPTH, validate_input_depth
+    return validate_input_depth(config.get("input_depth", DEFAULT_INPUT_DEPTH))
+
 def heading_level(value):
     int_value = positive_int(value)
     if int_value > 6:
@@ -37,10 +48,13 @@ def parse_cmd(args):
     from src.parser import convert_to_markdown
     failures = 0
     if os.path.isdir(args.file):
-        patterns = ["*.pdf", "*.pptx", "*.md", "*.adoc"]
-        files = []
-        for p in patterns:
-            files.extend(sorted(glob.glob(os.path.join(args.file, p))))
+        from src.input_scan import collect_files
+        try:
+            depth = _configured_input_depth(load_config())
+        except ValueError as e:
+            logger.error(str(e))
+            return 2
+        files = collect_files(args.file, depth=depth)
 
         if not files:
             logger.error(f"No supported files found in directory: {args.file}")
@@ -71,7 +85,13 @@ def chunk_cmd(args):
         chunk_level = args.level
 
     if os.path.isdir(args.file):
-        files = sorted(glob.glob(os.path.join(args.file, "*.md")))
+        from src.input_scan import collect_files
+        try:
+            depth = _configured_input_depth(config)
+        except ValueError as e:
+            logger.error(str(e))
+            return 2
+        files = collect_files(args.file, depth=depth, extensions=(".md",))
         if not files:
             logger.error(f"No .md files found in directory: {args.file}")
             return 1
@@ -98,7 +118,13 @@ def embed_cmd(args):
     failures = 0
 
     if os.path.isdir(args.file):
-        files = sorted(glob.glob(os.path.join(args.file, "*.json")))
+        from src.input_scan import collect_files
+        try:
+            depth = _configured_input_depth(load_config())
+        except ValueError as e:
+            logger.error(str(e))
+            return 2
+        files = collect_files(args.file, depth=depth, extensions=(".json",))
         if not files:
             logger.error(f"No .json files found in directory: {args.file}")
             return 1
@@ -178,28 +204,47 @@ def sync_cmd(args):
         logger.error(f"Input directory '{input_dir}' does not exist.")
         return 1
 
-    patterns = ["*.pdf", "*.pptx", "*.md", "*.adoc"]
-    current_input_files = []
-    for p in patterns:
-        current_input_files.extend(sorted(glob.glob(os.path.join(input_dir, p))))
-    current_input_files = [os.path.normpath(f) for f in current_input_files]
+    from src.input_scan import collect_files, relative_posix
+    try:
+        input_depth = getattr(args, "input_depth", None)
+        if input_depth is None:
+            input_depth = _configured_input_depth(config)
+        else:
+            from src.input_scan import validate_input_depth
+            input_depth = validate_input_depth(input_depth)
+    except ValueError as e:
+        logger.error(str(e))
+        return 2
+    current_input_files = collect_files(input_dir, depth=input_depth)
+    logger.info(f"Scanning input/ with input_depth={input_depth}: "
+                f"{len(current_input_files)} file(s) found.")
 
     # 2. Handle Deletions
+    # ファイルが実在するのに列挙範囲外（depthを浅くした、隠し化した等）の
+    # 場合は削除として扱わず、生成物・索引を保持して警告する（安全側）。
+    # depthを戻せば差分syncが再開する。実在しない場合のみ削除追随する。
     tracked_files = tracker.get_all_tracked_files()
     for tracked_file in tracked_files:
-        abs_tracked_file = os.path.normpath(project_path(tracked_file))
+        abs_tracked_file = os.path.normpath(project_path(*tracked_file.split("/")))
         if abs_tracked_file not in current_input_files:
+            if os.path.exists(abs_tracked_file):
+                logger.warning(
+                    f"Tracked file is outside the current input_depth={input_depth} "
+                    f"scan range; keeping its parsed/chunk/index entries: {tracked_file}. "
+                    "Increase input_depth to resume syncing it, or delete the file "
+                    "to remove it from the index.")
+                continue
             logger.info(f"File deleted: {tracked_file}. Cleaning up generated files...")
             record = tracker.get_file_record(tracked_file)
             parsed_file = record.get("parsed_file")
             chunk_file = record.get("chunk_file")
 
             if parsed_file:
-                abs_parsed = project_path(parsed_file) if not os.path.isabs(parsed_file) else parsed_file
+                abs_parsed = project_path(*parsed_file.split("/")) if not os.path.isabs(parsed_file) else parsed_file
                 if os.path.exists(abs_parsed):
                     os.remove(abs_parsed)
             if chunk_file:
-                abs_chunk = project_path(chunk_file) if not os.path.isabs(chunk_file) else chunk_file
+                abs_chunk = project_path(*chunk_file.split("/")) if not os.path.isabs(chunk_file) else chunk_file
                 if os.path.exists(abs_chunk):
                     os.remove(abs_chunk)
 
@@ -214,7 +259,7 @@ def sync_cmd(args):
     queue = list(current_input_files)
     while queue:
         input_file = queue.pop(0)
-        rel_input_file = os.path.relpath(input_file, config_module.PROJECT_ROOT)
+        rel_input_file = relative_posix(input_file, config_module.PROJECT_ROOT)
         current_hash = calculate_file_hash(input_file)
         record = tracker.get_file_record(rel_input_file)
 
@@ -223,8 +268,8 @@ def sync_cmd(args):
 
         is_unchanged = (record.get("hash") == current_hash)
 
-        abs_parsed = project_path(parsed_file) if (parsed_file and not os.path.isabs(parsed_file)) else parsed_file
-        abs_chunk = project_path(chunk_file) if (chunk_file and not os.path.isabs(chunk_file)) else chunk_file
+        abs_parsed = project_path(*parsed_file.split("/")) if (parsed_file and not os.path.isabs(parsed_file)) else parsed_file
+        abs_chunk = project_path(*chunk_file.split("/")) if (chunk_file and not os.path.isabs(chunk_file)) else chunk_file
 
         outputs_exist = (abs_parsed and os.path.exists(abs_parsed)) and \
                         (abs_chunk and os.path.exists(abs_chunk))
@@ -290,8 +335,8 @@ def sync_cmd(args):
                 # 埋め込み未完了。次回 sync で再試行されるが、今回の実行は失敗扱い
                 failures += 1
 
-            rel_parsed_path = os.path.relpath(parsed_path, config_module.PROJECT_ROOT) if parsed_path else None
-            rel_chunk_path = os.path.relpath(chunk_path, config_module.PROJECT_ROOT) if chunk_path else None
+            rel_parsed_path = relative_posix(parsed_path, config_module.PROJECT_ROOT) if parsed_path else None
+            rel_chunk_path = relative_posix(chunk_path, config_module.PROJECT_ROOT) if chunk_path else None
 
             tracker.update_file_record(rel_input_file, {
                 "hash": current_hash,
@@ -463,6 +508,9 @@ def config_cmd(args):
     if getattr(args, "parse_workers", None) is not None:
         config["parse_workers"] = args.parse_workers
         updated = True
+    if getattr(args, "input_depth", None) is not None:
+        config["input_depth"] = args.input_depth
+        updated = True
 
     if updated:
         with open(config_path, "w", encoding="utf-8") as f:
@@ -555,6 +603,7 @@ def main():
     sync_parser = subparsers.add_parser("sync", help="Automatically process new/modified/deleted files in input/")
     sync_parser.add_argument("--rebuild", action="store_true", help="Force full re-process of all files")
     sync_parser.add_argument("--parse-workers", type=non_negative_int, help="Parallel parse workers (0=auto: min(3, cpu//2); overrides config parse_workers)")
+    sync_parser.add_argument("--input-depth", type=input_depth_value, help="Subfolder depth under input/ to scan (0=top only, 1=one level [default], -1=unlimited; overrides config input_depth)")
 
     # parse cmd
     parse_parser = subparsers.add_parser("parse", help="Convert PDF/PPTX to Markdown (Supports file or directory)")
@@ -600,6 +649,7 @@ def main():
     config_parser.add_argument("--search-candidates", type=positive_int, help="Candidates fetched per engine before RRF fusion")
     config_parser.add_argument("--min-vector-score", type=score_value, help="Minimum cosine similarity for vector-only hits (no-answer threshold)")
     config_parser.add_argument("--parse-workers", type=non_negative_int, help="Parallel parse workers for sync (0=auto: min(3, cpu//2); ~2GB RAM per worker, so 3 max auto on 16GB machines)")
+    config_parser.add_argument("--input-depth", type=input_depth_value, help="Subfolder depth under input/ to scan (0=top only, 1=one level [default], -1=unlimited)")
 
     # split cmd
     split_parser = subparsers.add_parser("split", help="Split PDF into smaller files")

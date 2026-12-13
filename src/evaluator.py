@@ -52,8 +52,11 @@ def load_questions(path):
 
 def _is_relevant(hit, entry):
     if entry.get("chunk_id"):
-        return hit["chunk_id"] == entry["chunk_id"]
-    if hit.get("source_file") != entry.get("source_file"):
+        return hit["chunk_id"] == entry["chunk_id"].replace("\\", "/")
+    # source_file は相対パス（'/' 区切り）。Windows表記で書かれていても照合する
+    hit_source = (hit.get("source_file") or "").replace("\\", "/")
+    entry_source = (entry.get("source_file") or "").replace("\\", "/")
+    if hit_source != entry_source:
         return False
     heading = entry.get("heading")
     return heading is None or hit.get("heading") == heading

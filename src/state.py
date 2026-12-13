@@ -44,14 +44,17 @@ class StateTracker:
                 migrated_files = {}
                 for key, record in raw_state.get("files", {}).items():
                     rel_key = os.path.relpath(key, PROJECT_ROOT) if os.path.isabs(key) else key
-                    rel_key = os.path.normpath(rel_key)
+                    # 状態キーは '/' 区切りに正規化（Windowsでも同じ表記にする）
+                    rel_key = os.path.normpath(rel_key).replace(os.sep, "/")
 
                     migrated_record = record.copy()
                     for path_field in ["parsed_file", "chunk_file"]:
                         val = record.get(path_field)
                         if val and os.path.isabs(val):
                             rel_val = os.path.relpath(val, PROJECT_ROOT)
-                            migrated_record[path_field] = os.path.normpath(rel_val)
+                            migrated_record[path_field] = os.path.normpath(rel_val).replace(os.sep, "/")
+                        elif val:
+                            migrated_record[path_field] = os.path.normpath(val).replace(os.sep, "/")
 
                     migrated_files[rel_key] = migrated_record
 
